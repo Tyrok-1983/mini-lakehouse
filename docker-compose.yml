@@ -101,15 +101,28 @@ services:
       timeout: 10s
       retries: 20
 
+  schema-registry-init:
+    image: apache/kafka:4.0.0
+    container_name: lakehouse-schema-registry-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    mem_limit: 128m
+    restart: "no"
+    entrypoint: [ "/bin/sh", "-c", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic _schemas --partitions 1 --replication-factor 1 --config cleanup.policy=compact && /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:9092 --alter --topic _schemas --add-config cleanup.policy=compact && echo '_schemas ready'" ]
+
   schema-registry:
     image: confluentinc/cp-schema-registry:7.9.0
     container_name: lakehouse-schema-registry
     depends_on:
       kafka:
         condition: service_healthy
+      schema-registry-init:
+        condition: service_completed_successfully
     environment:
       SCHEMA_REGISTRY_HOST_NAME: schema-registry
       SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 1
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
       SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: backward
     ports:

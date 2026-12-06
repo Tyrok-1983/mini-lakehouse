@@ -7,7 +7,7 @@ set -eu
 # Запуск из любого cwd: всегда возвращаемся в корень репозитория
 cd "$(dirname "$0")/.."
 
-SNAP=$(docker exec -i lakehouse-trino trino --catalog iceberg --output-format CSV \
+SNAP=$(docker exec -i lakehouse-trino trino --catalog iceberg --output-format CSV_UNQUOTED \
       < sql/stage1_part1.sql | tail -n 1)
 
 case "$SNAP" in

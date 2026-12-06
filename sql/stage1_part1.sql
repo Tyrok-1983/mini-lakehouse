@@ -9,8 +9,9 @@ CREATE TABLE iceberg.demo.orders (
   amount      DECIMAL(12,2),
   created_at  TIMESTAMP
 )
-WITH (partitioning = ARRAY['DAY(created_at)'])
-COMMENT 'Демо-таблица этапа 1: скрытое партиционирование по дате';
+COMMENT 'Демо-таблица этапа 1: скрытое партиционирование по дате'
+WITH (partitioning = ARRAY['DAY(created_at)']);
+
 
 INSERT INTO iceberg.demo.orders VALUES
   (1, 100, 250.00,  TIMESTAMP '2026-12-05 10:15:00'),
