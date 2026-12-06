@@ -18,7 +18,7 @@ build-images:
   services:
     - docker:27-dind
   script:
-    - docker compose build generator ingest jobs
+    - docker compose build generator spark-ingest spark-jobs
     - docker compose up -d minio minio-init catalog-db trino
     - timeout 240 sh -c 'until docker compose exec -T trino trino --execute "SELECT 1" >/dev/null 2>&1; do sleep 5; done'
   after_script:
