@@ -1,0 +1,56 @@
+@startuml lakehouse_c4_containers
+' ============================================================
+' C2 — Containers: Mini-Lakehouse платформа (Проект 6)
+' ============================================================
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Mini-Lakehouse платформа — C2: Контейнеры (Docker Compose стек)
+
+Person(engineer, "Инженер данных", "Эксплуатация и развитие")
+Person(analyst, "Аналитик", "Запросы к agg-слою")
+
+System_Boundary(compose, "Mini-Lakehouse (docker-compose)" ) {
+
+  Container(generator, "Генератор событий", "Java, Kafka Producer", "Синтетический поток событий; сценарий эволюции схемы: v1 -> v2 (BACKWARD) через Schema Registry")
+
+  Container(kafka, "Kafka", "Apache Kafka", "Топик событий: единственный входной шлюз потока")
+
+  Container(registry, "Schema Registry", "Confluent / Apicurio", "Контракт входного потока, проверка совместимости схем при эволюции")
+
+  Container(spark_ingest, "Spark Ingest", "Spark 3.5 Structured Streaming (local mode)", "Kafka -> Iceberg raw: чтение топика, десериализация по схеме из Registry, запись в таблицу Iceberg; чекпойнты на персистентном volume")
+
+  Container(spark_batch, "Spark Batch Jobs", "Spark 3.5 (local mode)", "clean (дедуп/нормализация через MERGE INTO) и agg (агрегаты); DQ-шлюзы перед публикацией agg")
+
+  Container(airflow, "Airflow 3", "Airflow 3.4+, Python", "Data-aware оркестрация через assets: DAG raw -> clean -> agg; отдельный DAG maintenance (compaction, expire_snapshots, orphan files)")
+
+  Container(catalog, "Iceberg REST Catalog", "Apache Polaris / Nessie", "Каталожная абстракция: единая точка метаданных для Spark и Trino; Nessie — ветки dev/main")
+
+  ContainerDb(minio, "MinIO (S3)", "S3-совместимое хранилище", "Parquet-файлы таблиц Iceberg, метаданные, чекпойнты Spark, бэкап метаданных каталога")
+
+  Container(trino, "Trino", "Trino 484+", "SQL-движок к таблицам Iceberg через REST Catalog; минимальный RBAC: аналитик — только agg")
+
+  Container(promgrafana, "Prometheus + Grafana", "Prometheus, Grafana", "Лаг ингеста, длительность батчей, счётчик файлов в таблице, DQ-метрики, алерты DQ-шлюзов")
+}
+
+System_Ext(sqlClient, "SQL-клиент", "Инструмент аналитика")
+
+Rel(engineer, airflow, "Управление DAG, триггеры on demand")
+Rel(generator, kafka, "Пишет события", "Avro")
+Rel(generator, registry, "Регистрация схем v1/v2")
+Rel(spark_ingest, kafka, "Читает топик", "Spark Structured Streaming")
+Rel(spark_ingest, registry, "Десериализация по контракту", "REST")
+Rel(spark_ingest, catalog, "Чтение/фиксация метаданных raw", "REST")
+Rel(spark_ingest, minio, "Parquet raw + чекпойнты", "S3 API")
+Rel(airflow, spark_batch, "Запуск джоб по assets/расписанию", "spark-submit / compose run")
+Rel(spark_batch, catalog, "Метаданные clean/agg", "REST")
+Rel(spark_batch, minio, "Parquet clean/agg", "S3 API")
+Rel(airflow, catalog, "Maintenance: compaction, expire_snapshots, remove_orphan_files, rewrite_manifests", "Iceberg API")
+Rel(trino, catalog, "Метаданные таблиц", "REST")
+Rel(trino, minio, "Чтение parquet Iceberg", "S3 API")
+Rel(analyst, trino, "SQL-запросы (только agg, RBAC)", "SQL")
+Rel(trino, sqlClient, "Результаты запросов")
+Rel(spark_ingest, promgrafana, "Метрики: лаг ингеста")
+Rel(spark_batch, promgrafana, "Метрики: длительность батчей, DQ")
+Rel(trino, promgrafana, "Метрики запросов")
+Rel(airflow, promgrafana, "Счётчик файлов в таблице, статус DAG")
+@enduml

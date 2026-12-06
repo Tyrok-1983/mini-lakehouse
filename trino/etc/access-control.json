@@ -1,0 +1,23 @@
+{
+  "schemas": [
+    { "user": "trino",    "schema": ".*", "owner": true },
+    { "user": "engineer", "schema": ".*", "owner": true }
+  ],
+  "tables": [
+    {
+      "user": "trino",
+      "table": ".*",
+      "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP", "GRANT_SELECT"]
+    },
+    {
+      "user": "engineer",
+      "table": ".*",
+      "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP", "GRANT_SELECT"]
+    },
+    {
+      "user": "analyst",
+      "table": ".*\\.agg\\..*",
+      "privileges": ["SELECT"]
+    }
+  ]
+}

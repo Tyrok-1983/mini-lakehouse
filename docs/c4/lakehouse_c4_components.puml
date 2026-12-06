@@ -1,0 +1,41 @@
+@startuml lakehouse_c4_components
+' ============================================================
+' C3 — Components: слой трансформаций (Spark Batch Jobs)
+' ============================================================
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+title Mini-Lakehouse — C3: Компоненты слоя трансформаций (Spark Batch)
+
+Container_Boundary(batch, "Spark Batch Jobs (clean + agg)") {
+
+  Component(raw_reader, "RawTableReader", "Spark/Iceberg", "Инкрементальное чтение raw за интервал (по снапшотам Iceberg); source для DAG clean по ассету iceberg://raw.orders")
+
+  Component(dedup, "DedupNormalizer", "Spark SQL, MERGE INTO", "Дедупликация по идемпотентному ключу, нормализация: дубль в raw после рестарта ингеста не портит clean-слой")
+
+  Component(schema_evo, "SchemaEvolutionHandler", "Spark/Iceberg", "Чтение записей v1 и v2 в одной таблице: новые поля — NULL для старых строк; без миграции данных")
+
+  Component(dq_gateway, "DQ Gateway", "Модуль + правила-конфиг", "Шлюз перед публикацией agg: nullability ключевых полей, доля дублей после MERGE, скачок объёма > N% за интервал; метрики в Prometheus; провал -> agg не публикуется + алерт")
+
+  Component(agg_builder, "AggBuilder", "Spark SQL", "Агрегаты: выручка по дням, топ пользователей, метрики ошибок; запись в agg-таблицы только после прохождения DQ-шлюза")
+
+  Component(catalog_client, "CatalogClient", "Iceberg REST Catalog API", "Фиксация метаданных commit'ов clean/agg; ретраи и таймауты (Resilience4j, конфигурация в properties)")
+}
+
+ContainerDb(raw, "raw.orders (Iceberg)", "Iceberg/MinIO", "Сырой поток, скрытое партиционирование по дате")
+ContainerDb(clean, "clean.orders (Iceberg)", "Iceberg/MinIO", "Очищенные данные")
+ContainerDb(agg, "agg.daily (Iceberg)", "Iceberg/MinIO", "Агрегаты для аналитиков")
+ContainerDb(catalog, "REST Catalog", "Polaris/Nessie", "Метаданные таблиц и снапшоты")
+ContainerDb(prom, "Prometheus", "Prometheus", "Метрики")
+Container(bad, "Invalid records store", "Iceberg/MinIO", "Отдельная таблица/файл некорректных записей — пайплайн не останавливается")
+
+Rel(raw_reader, raw, "Инкрементальное чтение")
+Rel(raw_reader, dedup, "Строки за интервал")
+Rel(dedup, schema_evo, "Совместное чтение v1/v2")
+Rel(dedup, clean, "MERGE INTO (идемпотентно)")
+Rel(dedup, bad, "Невалидные записи")
+Rel(clean, dq_gateway, "Данные до публикации agg")
+Rel(dq_gateway, agg_builder, "Проходит шлюз")
+Rel(dq_gateway, prom, "DQ-метрики, алерт при провале")
+Rel(agg_builder, agg, "Публикация агрегатов")
+Rel(catalog_client, catalog, "Commits clean/agg")
+@enduml

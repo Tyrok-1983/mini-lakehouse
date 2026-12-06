@@ -1,0 +1,84 @@
+#!/bin/sh
+# Хаос-тест exactly-once: kill spark-ingest посреди микробатча -> рестарт ->
+# проверка, что дублей в clean нет (MERGE разгребает возможный дубль в raw).
+set -eu
+cd "$(dirname "$0")/.."
+
+echo "== 1. До рестарта: строк в clean =="
+docker compose --profile tools run --rm spark-jobs com.example.jobs.CleanJob
+docker exec -i lakehouse-trino trino --execute "SELECT count(*) AS clean_before FROM iceberg.clean.orders"
+
+echo "== 2. Kill spark-ingest посреди работы =="
+docker kill lakehouse-spark-ingest
+echo "-- контейнер убит; чекпойнты остались на volume --"
+
+echo "== 3. Рестарт ингеста =="
+docker compose up -d spark-ingest
+sleep 45
+
+echo "== 4. Повторный clean + подсчёт =="
+docker compose --profile tools run --rm spark-jobs com.example.jobs.CleanJob
+docker exec -i lakehouse-trino trino --execute "SELECT count(*) AS clean_after FROM iceberg.clean.orders"
+
+echo "== Критерий: чистых строк не меньше, дублей по order_id нет =="
+docker exec -i lakehouse-trino trino --execute "SELECT count(*) AS dups FROM (SELECT order_id FROM iceberg.clean.orders GROUP BY order_id HAVING count(*) > 1)"
+#!/bin/sh
+# Хаос-тест отказа каталога: kill catalog-db -> пайплайн останавливается ->
+# восстановление; данные в MinIO не теряются (S3 — источник истины данных).
+set -eu
+cd "$(dirname "$0")/.."
+
+echo "== 1. Бэкап метаданных каталога =="
+docker exec lakehouse-catalog-db pg_dump -U trino iceberg > /tmp/iceberg_catalog_backup.sql
+echo "-- бэкап сохранён: /tmp/iceberg_catalog_backup.sql --"
+
+echo "== 2. Kill каталога =="
+docker kill lakehouse-catalog-db
+
+echo "== 3. Попытка clean при мёртвом каталоге (ожидаем отказ, без порчи данных) =="
+docker compose --profile tools run --rm spark-jobs com.example.jobs.CleanJob || echo "-- ожидаемо: джоба упала на недоступном каталоге --"
+
+echo "== 4. Восстановление каталога =="
+docker compose up -d catalog-db
+sleep 15
+docker exec -i lakehouse-catalog-db psql -U trino -d iceberg < /tmp/iceberg_catalog_backup.sql
+
+echo "== 5. Clean после восстановления =="
+docker compose --profile tools run --rm spark-jobs com.example.jobs.CleanJob
+
+echo "== Критерий: каталог восстановлен, clean работает, parquet в MinIO цел =="
+#!/bin/sh
+# Демо эволюции схемы: контракт v2 (новые поля payment_method, device) вRegistry,
+# ingest пишет в ту же таблицу; Trino читает v1 и v2 вместе — старые строки с NULL.
+set -eu
+cd "$(dirname "$0")/.."
+
+echo "== 1. События v2 уже идут от генератора (V2_EVERY). Clean обновляет clean-слой =="
+docker compose --profile tools run --rm spark-jobs com.example.jobs.CleanJob
+
+echo "== 2. Trino: события v1 и v2 в одной таблице; v1-строки — NULL в новых полях =="
+docker exec -i lakehouse-trino trino --execute \
+  "SELECT order_id, amount, payment_method, device FROM iceberg.clean.orders ORDER BY order_id LIMIT 10"
+
+echo "== 3. Отказ несовместимой v3 виден в логах генератора: Registry вернул 409 =="
+docker logs lakehouse-generator 2>&1 | grep -i "отверг" || echo "-- v3 не регистрировалась (TRY_INCOMPATIBLE=false?) --"
+
+echo "== Критерий: без миграции данных, обе версии читаются одним запросом =="
+#!/bin/sh
+# Демо maintenance: компакция raw.orders + замер файлов до/после.
+set -eu
+cd "$(dirname "$0")/.."
+
+echo "== 1. Файлов в raw.orders до компакции (после микробатчей — много мелких) =="
+docker exec -i lakehouse-trino trino --execute \
+  "SELECT count(*) AS files_before FROM iceberg.raw.\"orders$files\""
+
+echo "== 2. Компакция + expire_snapshots + orphan files =="
+docker compose --profile tools run --rm spark-jobs com.example.jobs.MaintenanceJob
+
+echo "== 3. Файлов после компакции =="
+docker exec -i lakehouse-trino trino --execute \
+  "SELECT count(*) AS files_after FROM iceberg.raw.\"orders$files\""
+
+echo "== Критерий: files_after < files_before, критерий stage1 (rows_v1=3) не сломан =="
+sh scripts/stage1_demo.sh

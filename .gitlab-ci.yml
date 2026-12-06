@@ -1,0 +1,42 @@
+# Сборка стека включает собственный образ Trino: официальный образ не содержит
+# PostgreSQL JDBC-драйвер для JDBC-каталога Iceberg (см. trino/Dockerfile).
+# Сборка = multi-stage Dockerfile (единый путь CI и локальной машины).
+# Юнит-тесты Java прогоняются maven внутри docker build (см. Dockerfile модулей).
+# DOCKER_HOST/TLS — стандартная схема CLI-образа с сервисом docker:dind на
+# шаред-раннерах gitlab.com.
+stages:
+  - build
+  - smoke
+
+variables:
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_TLS_CERTDIR: ""
+
+build-images:
+  stage: build
+  image: docker:27
+  services:
+    - docker:27-dind
+  script:
+    - docker compose build generator ingest jobs
+    - docker compose up -d minio minio-init catalog-db trino
+    - timeout 240 sh -c 'until docker compose exec -T trino trino --execute "SELECT 1" >/dev/null 2>&1; do sleep 5; done'
+  after_script:
+    - docker compose down -v || true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+smoke-e2e:
+  stage: smoke
+  image: docker:27
+  services:
+    - docker:27-dind
+  script:
+    - docker compose up --build -d
+    - timeout 300 sh -c 'until docker compose exec -T trino trino --execute "SELECT 1" >/dev/null 2>&1; do sleep 5; done'
+    - sh scripts/stage1_demo.sh
+  after_script:
+    - docker compose down -v || true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

@@ -1,0 +1,284 @@
+name: mini-lakehouse
+
+services:
+  minio:
+    # minio/minio и minio/mc удалены из Docker Hub (2026-09), quay.io отдаёт 401 на анонимные
+    # пуллы (2026-10). Зеркала на Docker Hub (пуллы подтверждены пользователем 2026-12-06):
+    #   server: tobi312/minio:RELEASE.2025-09-07T16-13-09Z
+    #   mc:     netiedge/minio-mc:RELEASE.2025-01-17T23-25-50Z (команда mc alias set совместима)
+    # Запасной вариант server (если tobi312 исчезнет): netiedge/minio:RELEASE.2025-01-20T14-49-07Z
+    image: tobi312/minio:RELEASE.2025-09-07T16-13-09Z
+    container_name: lakehouse-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio-init:
+    # См. комментарий у сервиса minio выше: Docker Hub-репозиторий удалён, quay отдаёт 401.
+    image: netiedge/minio-mc:RELEASE.2025-01-17T23-25-50Z
+    container_name: lakehouse-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    mem_limit: 128m
+    restart: "no"
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minioadmin minioadmin &&
+      mc mb --ignore-existing local/lakehouse &&
+      echo 'bucket lakehouse ready'"
+
+  catalog-db:
+    image: postgres:16-alpine
+    container_name: lakehouse-catalog-db
+    environment:
+      POSTGRES_DB: iceberg
+      POSTGRES_USER: trino
+      POSTGRES_PASSWORD: trino
+    volumes:
+      - catalog-db-data:/var/lib/postgresql/data
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trino -d iceberg"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  trino:
+    build: ./trino
+    container_name: lakehouse-trino
+    depends_on:
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      catalog-db:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./trino/etc:/etc/trino:ro
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/info || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  kafka:
+    image: apache/kafka:4.0.0
+    container_name: lakehouse-kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.9.0
+    container_name: lakehouse-schema-registry
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: backward
+    ports:
+      - "8081:8081"
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/subjects || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  tables-init:
+    build: ./jobs
+    image: mini-lakehouse/jobs:latest
+    container_name: lakehouse-tables-init
+    depends_on:
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      catalog-db:
+        condition: service_healthy
+    command: ["--driver-memory", "1g", "--class", "com.example.jobs.CreateTables", "/opt/spark-jobs/jobs.jar"]
+    environment:
+      SPARK_MASTER: local[*]
+      ICEBERG_JDBC_URI: jdbc:postgresql://catalog-db:5432/iceberg
+      ICEBERG_JDBC_USER: trino
+      ICEBERG_JDBC_PASSWORD: trino
+      ICEBERG_WAREHOUSE: s3://lakehouse/warehouse
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_PATH_STYLE: "true"
+    mem_limit: 1536m
+    restart: "no"
+
+  generator:
+    build: ./generator
+    image: mini-lakehouse/generator:latest
+    container_name: lakehouse-generator
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      KAFKA_TOPIC: orders.events
+      EVENT_INTERVAL_MS: "1000"
+      INVALID_EVERY: "20"
+      V2_EVERY: "50"
+    mem_limit: 256m
+    restart: on-failure
+
+  spark-ingest:
+    build: ./ingest
+    image: mini-lakehouse/ingest:latest
+    container_name: lakehouse-spark-ingest
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+      tables-init:
+        condition: service_completed_successfully
+    volumes:
+      - checkpoints:/opt/spark/checkpoints
+    environment:
+      SPARK_MASTER: local[*]
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      KAFKA_TOPIC: orders.events
+      CHECKPOINT_DIR: /opt/spark/checkpoints/orders
+      ICEBERG_JDBC_URI: jdbc:postgresql://catalog-db:5432/iceberg
+      ICEBERG_JDBC_USER: trino
+      ICEBERG_JDBC_PASSWORD: trino
+      ICEBERG_WAREHOUSE: s3://lakehouse/warehouse
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_PATH_STYLE: "true"
+      PUSHGATEWAY_URL: http://pushgateway:9091
+    mem_limit: 2g
+    restart: "no"
+
+  spark-jobs:
+    build: ./jobs
+    image: mini-lakehouse/jobs:latest
+    container_name: lakehouse-spark-jobs
+    profiles: ["tools"]
+    environment:
+      SPARK_MASTER: local[*]
+      ICEBERG_JDBC_URI: jdbc:postgresql://catalog-db:5432/iceberg
+      ICEBERG_JDBC_USER: trino
+      ICEBERG_JDBC_PASSWORD: trino
+      ICEBERG_WAREHOUSE: s3://lakehouse/warehouse
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_PATH_STYLE: "true"
+      PUSHGATEWAY_URL: http://pushgateway:9091
+    mem_limit: 2g
+    restart: "no"
+
+  pushgateway:
+    image: prom/pushgateway:v1.11.0
+    container_name: lakehouse-pushgateway
+    mem_limit: 64m
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: lakehouse-prometheus
+    profiles: ["observability"]
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    mem_limit: 512m
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: lakehouse-grafana
+    profiles: ["observability"]
+    depends_on:
+      prometheus:
+        condition: service_started
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./observability/grafana-datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml:ro
+    ports:
+      - "3000:3000"
+    mem_limit: 256m
+
+  airflow:
+    build: ./airflow
+    image: mini-lakehouse/airflow:latest
+    container_name: lakehouse-airflow
+    profiles: ["orchestration"]
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    command: standalone
+    ports:
+      - "8088:8080"
+    environment:
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://localhost:8080/execution/
+      _AIRFLOW_DB_UPGRADE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+      LAKEHOUSE_PROJECT_DIR: /opt/airflow/project
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - .:/opt/airflow/project:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - airflow-db:/opt/airflow/standalone
+    mem_limit: 1500m
+
+volumes:
+  minio-data:
+  catalog-db-data:
+  checkpoints:
+  prometheus-data:
+  grafana-data:
+  airflow-db:

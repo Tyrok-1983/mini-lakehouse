@@ -1,0 +1,23 @@
+@startuml lakehouse_c4_context
+' ============================================================
+' C1 — System Context: Mini-Lakehouse платформа (Проект 6)
+' Требует include-библиотеку C4-PlantUML (render с интернетом
+' или vendored-копией каталога plantuml-stdlib/C4-PlantUML)
+' ============================================================
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+title Mini-Lakehouse платформа — C1: Системный контекст
+
+Person(engineer, "Инженер данных", "Разворачивает, эксплуатирует и развивает платформу; владелец репозитория (pet-проект портфолио)")
+Person(analyst, "Аналитик", "Читает агрегированные данные через SQL-клиент; права — только на слой agg (RBAC Trino)")
+
+System(lakehouse, "Mini-Lakehouse платформа", "Поток событий: Kafka -> Iceberg (MinIO) -> трансформации (Spark) -> аналитика (Trino). Оркестрация Airflow 3, наблюдаемость Prometheus/Grafana", $tags="primary")
+
+System_Ext(kafka, "Kafka", "Внешний источник событий; контракт потока через Schema Registry (BACKWARD-совместимость)")
+System_Ext(sqlClient, "SQL-клиент (DBeaver/JDBC)", "Инструмент аналитика для ad-hoc запросов")
+
+Rel(analyst, lakehouse, "Анализирует данные через Trino", "SQL")
+Rel(engineer, lakehouse, "Развёртывание (docker compose up --build), эксплуатация, maintenance", "Docker/CLI")
+Rel(kafka, lakehouse, "Поток событий в топик", "Avro")
+@enduml
