@@ -9,8 +9,9 @@ import org.apache.spark.sql.SparkSession;
  */
 public class CleanJob {
 
+    /** Выполняет MERGE raw.orders → clean.orders по order_id и логирует итоговый размер clean-слоя. */
     public static void main(String[] args) {
-        SparkSession spark = SparkBootstrap.newSession(JobsConfig.fromEnv(), "clean-orders");
+        SparkSession spark = SparkBootstrap.newSession(JobsConfig.fromProperties(), "clean-orders");
         try {
             spark.sql("""
                 MERGE INTO lakehouse.clean.orders AS t

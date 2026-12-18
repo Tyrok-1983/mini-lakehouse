@@ -1,83 +1,84 @@
 package com.example.generator;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Map;
 
-/** Регистрация контрактов v1/v2 в Schema Registry + включение BACKWARD-совместимости. */
+/**
+ * Регистрация контрактов v1/v2 в Schema Registry и управление режимом совместимости.
+ * Сценарий демо: v1 и v2 при режиме NONE, затем BACKWARD и демонстративная
+ * попытка несовместимой v3 — Registry отвечает 409.
+ * Схемы читаются из resources (schemas/*.json), параметры — из application.properties.
+ */
 public class SchemaRegistrar {
 
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
     private final String baseUrl;
-    private final HttpClient http = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(5))
-            .build();
+    private final String subject;
+    private final int maxAttempts;
+    private final long retryPauseMs;
+    private final int requestTimeoutMs;
+    private final HttpClient http;
 
-    public SchemaRegistrar(String baseUrl) {
-        this.baseUrl = baseUrl;
+    /**
+     * Создаёт клиент реестра с параметрами из конфигурации.
+     *
+     * @param props загруженные свойства приложения
+     */
+    public SchemaRegistrar(AppProperties props) {
+        this.baseUrl = props.getString("schema.registry.url", "SCHEMA_REGISTRY_URL");
+        this.subject = props.getString("schema.registry.subject", null);
+        this.maxAttempts = props.getInt("schema.registry.max-attempts", null);
+        this.retryPauseMs = props.getLong("schema.registry.retry-pause-ms", null);
+        this.requestTimeoutMs = props.getInt("schema.registry.request-timeout-ms", null);
+        this.http = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofMillis(props.getInt("schema.registry.connect-timeout-ms", null)))
+                .build();
     }
 
-    private static final String SCHEMA_V1 = """
-            {
-              "$schema": "https://json-schema.org/draft/2020-12/schema",
-              "title": "OrderEvent",
-              "type": "object",
-              "required": ["order_id", "customer_id", "amount", "created_at"],
-              "properties": {
-                "order_id":    {"type": "integer"},
-                "customer_id": {"type": "integer"},
-                "amount":      {"type": ["number", "null"]},
-                "created_at":  {"type": "string", "format": "date-time"}
-              }
-            }""";
+    /**
+     * Включает режим NONE на время первичной регистрации v1/v2: Confluent считает
+     * добавление свойств в открытую модель (без additionalProperties:false) несовместимым
+     * в BACKWARD, а регистрация базовых версий должна пройти без ограничений.
+     */
+    public void setCompatibilityNone() {
+        setCompatibility("NONE");
+    }
 
-    private static final String SCHEMA_V2 = """
-            {
-              "$schema": "https://json-schema.org/draft/2020-12/schema",
-              "title": "OrderEvent",
-              "type": "object",
-              "required": ["order_id", "customer_id", "amount", "created_at"],
-              "properties": {
-                "order_id":    {"type": "integer"},
-                "customer_id": {"type": "integer"},
-                "amount":      {"type": ["number", "null"]},
-                "created_at":  {"type": "string", "format": "date-time"},
-                "payment_method": {"type": ["string", "null"], "enum": ["CARD", "SBP", "CASH", null]},
-                "device":         {"type": ["string", "null"], "enum": ["MOBILE", "DESKTOP", "KIOSK", null]}
-              }
-            }""";
-
-    /** Несовместимая v3: amount объявлен строго числом — ломает BACKWARD с v1 (number|null). */
-    private static final String SCHEMA_V3_INCOMPATIBLE = """
-            {
-              "$schema": "https://json-schema.org/draft/2020-12/schema",
-              "title": "OrderEvent",
-              "type": "object",
-              "required": ["order_id", "customer_id", "amount", "created_at"],
-              "properties": {
-                "order_id":    {"type": "integer"},
-                "customer_id": {"type": "integer"},
-                "amount":      {"type": "number"},
-                "created_at":  {"type": "string", "format": "date-time"}
-              }
-            }""";
-
+    /** Включает BACKWARD: новые версии схемы не должны ломать читателей предыдущей. */
     public void setCompatibilityBackward() {
-        String body = "{\"compatibility\": \"BACKWARD\"}";
-        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/config/orders-events-value"))
-                .header("Content-Type", "application/vnd.schemaregistry.v1+json")
-                .PUT(HttpRequest.BodyPublishers.ofString(body)).build();
-        send(req);
+        setCompatibility("BACKWARD");
     }
 
-    public void registerV1() { register(SCHEMA_V1); }
-    public void registerV2() { register(SCHEMA_V2); }
+    /** Регистрирует контракт v1 из ресурса schemas/order-event-v1.json. */
+    public void registerV1() {
+        register(loadSchema("/schemas/order-event-v1.json"));
+    }
 
-    /** Демонстрация отказа: несовместимая v3 должна получить 409 от Registry. */
+    /** Регистрирует контракт v2 из ресурса schemas/order-event-v2.json. */
+    public void registerV2() {
+        register(loadSchema("/schemas/order-event-v2.json"));
+    }
+
+    /**
+     * Демонстрация контракта: несовместимая v3 (amount строго число, без null)
+     * должна быть отвергнута Registry ошибкой 409.
+     *
+     * @return true, если Registry неожиданно принял схему (демо-контракт сломан)
+     */
     public boolean tryRegisterIncompatibleV3() {
         try {
-            register(SCHEMA_V3_INCOMPATIBLE);
+            register(loadSchema("/schemas/order-event-v3-incompatible.json"));
             return true;
         } catch (RuntimeException e) {
             System.out.println("[Ожидаемо] Registry отверг несовместимую v3: " + e.getMessage());
@@ -85,73 +86,93 @@ public class SchemaRegistrar {
         }
     }
 
-    private void register(String schema) {
-        String body = "{\"schemaType\": \"JSON\", \"schema\": " + jsonEscape(schema) + "}";
-        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/subjects/orders-events-value/versions"))
-                .header("Content-Type", "application/vnd.schemaregistry.v1+json")
-                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+    /** Меняет режим совместимости subject'а (PUT /config/&lt;subject&gt;). */
+    private void setCompatibility(String level) {
+        HttpRequest req = requestBuilder(baseUrl + "/config/" + subject)
+                .PUT(HttpRequest.BodyPublishers.ofString(json(Map.of("compatibility", level))))
+                .build();
         send(req);
     }
 
+    /** Регистрирует новую версию схемы (POST /subjects/&lt;subject&gt;/versions). */
+    private void register(String schema) {
+        HttpRequest req = requestBuilder(baseUrl + "/subjects/" + subject + "/versions")
+                .POST(HttpRequest.BodyPublishers.ofString(json(Map.of("schemaType", "JSON", "schema", schema))))
+                .build();
+        send(req);
+    }
+
+    /** Сериализует JSON-тело запроса средствами Jackson. */
+    private static String json(Map<String, String> payload) {
+        try {
+            return MAPPER.writeValueAsString(payload);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Не удалось сериализовать запрос к Registry", e);
+        }
+    }
+
+    /** Единый конструктор запросов: заголовки и таймаут на весь запрос. */
+    private HttpRequest.Builder requestBuilder(String url) {
+        return HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofMillis(requestTimeoutMs))
+                .header("Content-Type", "application/vnd.schemaregistry.v1+json");
+    }
+
     /**
-     * Ретраи ТОЛЬКО для 5xx и соединительных ошибок — реестр после старта ещё
-     * инициализирует своё Kafka-хранилище (_schemas) и может отвечать 5xx.
-     * 4xx — финальный ответ: 409 для несовместимой v3 это ожидаемое поведение
-     * демо, ретраить его нельзя (иначе демо зависнет).
+     * Ретраи ТОЛЬКО на 5xx и соединительные ошибки: реестр после старта ещё
+     * инициализирует Kafka-хранилище (_schemas). 4xx — финальный ответ:
+     * 409 для несовместимой v3 ретраить нельзя, иначе демо зависнет.
      */
     private void send(HttpRequest req) {
-        for (int attempt = 1; attempt <= 30; attempt++) {
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
                 HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
                 if (resp.statusCode() / 100 == 2) {
                     return;
                 }
                 if (resp.statusCode() / 100 == 5) {
-                    if (attempt % 5 == 0) {
-                        System.out.println("[generator] реестр ещё инициализируется ("
-                                + resp.statusCode() + "), попытка " + attempt + "/30");
-                    }
-                    sleep(2000L);
-                    continue;
+                    logRetry(attempt, "реестр ещё инициализируется (" + resp.statusCode() + ")");
+                } else {
+                    throw new IllegalStateException("Schema Registry вернул " + resp.statusCode() + ": " + resp.body());
                 }
-                // 4xx — окончательный ответ (в т.ч. 409 для демо несовместимой v3)
-                throw new IllegalStateException("Schema Registry вернул " + resp.statusCode() + ": " + resp.body());
             } catch (IllegalStateException e) {
                 throw e;
             } catch (java.io.IOException e) {
-                if (attempt % 5 == 0) {
-                    System.out.println("[generator] реестр недоступен (соединение), попытка " + attempt + "/30");
-                }
-                sleep(2000L);
+                logRetry(attempt, "реестр недоступен (соединение)");
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new RuntimeException("Поток прерван во время запроса к Schema Registry", e);
             }
+            sleep(retryPauseMs);
         }
-        throw new RuntimeException("Schema Registry недоступен после 30 попыток");
+        throw new RuntimeException("Schema Registry недоступен после " + maxAttempts + " попыток");
     }
 
-
-    private static String jsonEscape(String s) {
-        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"")
-                .replace("\n", "\\n").replace("\t", "\\t") + "\"";
+    /** Диагностика ретрая раз в 5 попыток, чтобы не засорять лог. */
+    private void logRetry(int attempt, String what) {
+        if (attempt % 5 == 0) {
+            System.out.println("[generator] " + what + ", попытка " + attempt + "/" + maxAttempts);
+        }
     }
 
-    /** Пауза с гашением прерывания: InterruptedException не прокидывается,
-     *  чтобы вызовы sleep не требовали checked-деклараций в вызывающих методах. */
+    /** Читает JSON-схему из ресурса модуля. */
+    private static String loadSchema(String resourcePath) {
+        try (InputStream in = SchemaRegistrar.class.getResourceAsStream(resourcePath)) {
+            if (in == null) {
+                throw new IllegalStateException("Ресурс схемы не найден: " + resourcePath);
+            }
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalStateException("Не удалось прочитать схему " + resourcePath, e);
+        }
+    }
+
+    /** Пауза с восстановлением флага прерывания. */
     private static void sleep(long ms) {
-        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
-
-    /** NONE на время первичной регистрации v1/v2: Confluent считает добавление
-     *  свойств в открытую модель (без additionalProperties:false) несовместимым
-     *  BACKWARD, а поле registration должно пройти без ограничений. */
-    public void setCompatibilityNone() {
-        String body = "{\"compatibility\": \"NONE\"}";
-        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/config/orders-events-value"))
-                .header("Content-Type", "application/vnd.schemaregistry.v1+json")
-                .PUT(HttpRequest.BodyPublishers.ofString(body)).build();
-        send(req);
-    }
-
 }

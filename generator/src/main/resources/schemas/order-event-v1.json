@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OrderEvent",
+  "type": "object",
+  "required": ["order_id", "customer_id", "amount", "created_at"],
+  "properties": {
+    "order_id":    {"type": "integer"},
+    "customer_id": {"type": "integer"},
+    "amount":      {"type": ["number", "null"]},
+    "created_at":  {"type": "string", "format": "date-time"}
+  }
+}

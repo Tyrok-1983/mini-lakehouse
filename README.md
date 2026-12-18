@@ -13,11 +13,10 @@ assets), наблюдаемость — Prometheus/Grafana.
 - воспроизводимо доказать exactly-once на пути Kafka → Iceberg (kill-and-restart тест);
 - показать промышленные паттерны: DQ-шлюз перед публикацией агрегатов,
   invalid-маршрутизация вместо падения пайплайна, контракт потока через Schema Registry,
-  RBAC на SQL-движке, метрики микробатчей.
+  операционная схема БД под Flyway, RBAC на SQL-движке, метрики микробатчей.
 
 Постановка — `docs/statement.md`, архитектура — `docs/c4/`, история версий — `VERSIONS.md`.
 Подготовка к собеседованию: `docs/interview_prep.txt` (44 вопроса с ответами).
-
 
 ## Этапы
 
@@ -44,6 +43,9 @@ generator (Java) ──> Kafka (orders.events) ──> spark-ingest (Structured 
                                      DQ-шлюз (nulls, дубли, скачок объёма)
                                                      ▼
                                      AggJob → agg.daily_revenue → Trino (SELECT)
+                                                     
+catalog-db (PostgreSQL): JDBC-каталог Iceberg (public) + схема ops (Flyway):
+аудит DQ-прогонов ops.dq_runs, водяные знаки ops.ingest_watermarks
 ```
 
 - **raw** — поток из Kafka пишется Spark Structured Streaming; чекпойнты на персистентном
@@ -51,15 +53,17 @@ generator (Java) ──> Kafka (orders.events) ──> spark-ingest (Structured 
 - **clean** — слой без дублей: `MERGE INTO` по `order_id`. Дубль в raw после рестарта
   ингеста разгребается здесь — слой не портится.
 - **agg** — публикуется только после DQ-шлюза: проверяются nullability, доля дублей и
-  резкий скачок объёма; провал шлюза — публикация не происходит (DQ_FAILED в логах).
+  резкий скачок объёма; провал шлюза — публикация не происходит (DQ_FAILED в логах),
+  результат каждого прогона пишется в `ops.dq_runs` **до** решения о публикации.
 - **invalid** — некорректные события уходят в отдельную таблицу, пайплайн не останавливается.
 
 ## Из чего состоит
 
 | Компонент | Версия | Роль |
 |---|---|---|
-| MinIO | release 2025-09 | S3-совместимое хранилище данных (замена HDFS) |
-| PostgreSQL 16 | 16 | JDBC-каталог Iceberg (шаблон REST-каталога — в `trino/etc`) |
+| MinIO | release 2025-09 (зеркала, см. ниже) | S3-совместимое хранилище данных (замена HDFS) |
+| PostgreSQL 16 | 16 | JDBC-каталог Iceberg (шаблон REST-каталога — в `trino/etc`) + схема `ops` |
+| Flyway | 13.13 | миграции схемы `ops` (модуль `migrations/`, сервис `db-migrations`) |
 | Trino | 484 (собственный образ) | SQL-движок к Iceberg, минимальный RBAC; образ добавляет PostgreSQL JDBC-драйвер в плагин iceberg (`trino/Dockerfile`) |
 | Iceberg | 1.9.2, формат v2 | табличный формат (time travel, MERGE, компакция) |
 | Kafka | 4.0 (KRaft) | поток событий `orders.events` |
@@ -68,11 +72,27 @@ generator (Java) ──> Kafka (orders.events) ──> spark-ingest (Structured 
 | Airflow | 3.0.2 | data-aware оркестрация (assets) — профиль `orchestration` |
 | Prometheus / Pushgateway / Grafana | текущие | метрики и дашборды — профиль `observability` |
 
-Модули кода (Java 21, Lombok):
-- `generator/` — генератор событий заказов (v1/v2 по контракту из Registry, демо-отказ v3);
-- `ingest/` — Spark Structured Streaming: Kafka → raw (+ invalid), метрики микробатчей;
-- `jobs/` — `CreateTables`, `CleanJob` (MERGE), `AggJob` (DQ-шлюз), `MaintenanceJob`
-  (компакция + expire_snapshots + orphan files), пакет `dq/` с юнит-тестами.
+**Про образы MinIO:** оригинальные `minio/minio` и `minio/mc` удалены из Docker Hub,
+quay.io отдаёт 401 на анонимные пуллы — в `docker-compose.yml` используются проверенные
+зеркала: `tobi312/minio:RELEASE.2025-09-07T16-13-09Z` и
+`netiedge/minio-mc:RELEASE.2025-01-17T23-25-50Z`; запасной вариант server —
+`netiedge/minio:RELEASE.2025-01-20T14-49-07Z`. Тот же приём (зеркало явно в `FROM`,
+потому что BuildKit не опирается на `registry-mirrors` демона) применён в
+`airflow/Dockerfile` для базового образа Airflow.
+
+Модули кода (Java 17, модуль `migrations` — Java 21; Lombok):
+- `generator/` — генератор событий заказов (v1/v2 по контракту из Registry, демо-отказ v3,
+  флаг `TRY_INCOMPATIBLE`);
+- `ingest/` — Spark Structured Streaming: Kafka → raw (+ invalid), кумулятивные метрики
+  в Pushgateway (клиент `simpleclient_pushgateway`);
+- `jobs/` — `CreateTables`, `CleanJob` (MERGE), `AggJob` (DQ-шлюз + аудит в `ops.dq_runs`),
+  `MaintenanceJob` (компакция + expire_snapshots + orphan files), пакет `dq/` с юнит-тестами;
+- `migrations/` — прогонщик миграций Flyway (схема `ops`); схему `public`, где живут
+  метаданные JDBC-каталога Iceberg, не трогает.
+
+Конфигурация всех модулей — через `application.properties` в classpath + переопределение
+переменными окружения. Дефолтов в коде нет: отсутствующий ключ — ошибка старта с именем
+ключа (см. раздел «Конфигурация»).
 
 Скрипты (`scripts/`), SQL (`sql/`), DAG-и (`airflow/dags/`), наблюдаемость
 (`observability/`), CI (`.gitlab-ci.yml`), C4-диаграммы (`docs/c4/`).
@@ -84,6 +104,7 @@ generator (Java) ──> Kafka (orders.events) ──> spark-ingest (Structured 
 | raw | `iceberg.raw.orders` (+ `iceberg.raw.orders_invalid`) | Spark Structured Streaming |
 | clean | `iceberg.clean.orders` | Spark CleanJob (MERGE) |
 | agg | `iceberg.agg.daily_revenue` | Spark AggJob (после DQ-шлюза) |
+| ops (PostgreSQL) | `ops.dq_runs`, `ops.ingest_watermarks` | Flyway (схема), AggJob (аудит) |
 
 Имена каталогов: внутри Spark каталог называется `lakehouse` (регистрируется джобами),
 в Trino — `iceberg` (по имени `trino/etc/catalog/iceberg.properties`). Не перепутать при
@@ -97,13 +118,38 @@ generator (Java) ──> Kafka (orders.events) ──> spark-ingest (Structured 
 Java/Maven локально не нужны: сборка идёт внутри Docker-образов, юнит-тесты DQ
 прогоняются прямо при сборке.
 
+## Конфигурация
+
+Единственный источник дефолтов — `application.properties` каждого модуля. Переменные
+окружения переопределяют свойства сверху; если значения нет ни там, ни там — приложение
+не стартует и в ошибке назван ключ. Ключевые переменные (дефолты — в properties):
+
+- `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPIC`, `SCHEMA_REGISTRY_URL`, `SCHEMA_REGISTRY_SUBJECT`
+- `EVENT_INTERVAL_MS`, `INVALID_EVERY`, `V2_EVERY`, `TRY_INCOMPATIBLE`
+- `SPARK_MASTER`, `CHECKPOINT_DIR`
+- `ICEBERG_JDBC_URI`, `ICEBERG_JDBC_USER`, `ICEBERG_JDBC_PASSWORD`, `ICEBERG_WAREHOUSE`
+- `S3_ENDPOINT`, `S3_REGION`, `S3_PATH_STYLE`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`
+- `PUSHGATEWAY_URL`
+- `DQ_NULLABILITY_THRESHOLD`, `DQ_DUP_THRESHOLD`, `DQ_VOLUME_JUMP_THRESHOLD`
+- `MAINTENANCE_RETENTION_DAYS`, `AGG_WINDOW_DAYS`
+- `DB_JDBC_URI`, `DB_USER`, `DB_PASSWORD` (модуль миграций)
+- `AIRFLOW__API_AUTH__SIMPLE_AUTH_MANAGER__ADMIN_PASSWORD` (сервис `airflow` — пароль
+  входа в UI, минимум 8 символов)
+
 ## Порядок запуска
 
 **Шаг 1.** Поднять ядро стека (первый раз — сборка образов, 5–15 мин):
 ```bash
 docker compose up --build -d
 ```
-**Шаг 2.** Подождать готовности Trino (1–2 мин после старта), затем::
+Порядок старта управляется `depends_on`: `minio` → `minio-init` → `catalog-db` →
+`db-migrations` (схема `ops`) → `tables-init` (идемпотентное создание таблиц Iceberg) →
+`kafka` → `schema-registry-init` (топик `_schemas`, compacted) → `schema-registry` →
+`generator` и `spark-ingest`.
+Лог брокера Kafka живёт на volume `kafka-data`: пересоздание контейнера `kafka`
+не сбрасывает offsets и не рассинхронизирует чекпойнты ингеста.
+
+**Шаг 2.** Подождать готовности Trino (1–2 мин после старта), затем:
 ```bash
 bash scripts/stage1_demo.sh            # демо этапа 1: Iceberg + time travel
 ```
@@ -119,7 +165,7 @@ sh scripts/e2e_demo.sh
 ```bash
 & "C:\Program Files\Git\bin\bash.exe" scripts/e2e_demo.sh
 ```
-**Шаг 4.** Хаос-тесты и остальное (каждый — самодостаточный)::
+**Шаг 4.** Хаос-тесты и остальное (каждый — самодостаточный):
 ```bash
 sh scripts/chaos_ingest_restart.sh    # exactly-once: kill ингеста → рестарт → дублей нет
 ```
@@ -139,11 +185,14 @@ sh scripts/schema_evolution_demo.sh   # эволюция схемы v1 → v2 б
 ```bash
 & "C:\Program Files\Git\bin\bash.exe" scripts/schema_evolution_demo.sh
 ```
-**Шаг 5.** (опционально) Оркестрация и наблюдаемость::
+**Шаг 5.** (опционально) Оркестрация и наблюдаемость:
 ```bash
-docker compose --profile orchestration up -d airflow   # UI: http://localhost:8088 (admin/admin)
+docker compose --profile orchestration up -d airflow   # UI: http://localhost:8088
 docker compose --profile observability up -d           # Grafana: 3000, Prometheus: 9090
 ```
+Логин в Airflow UI — `admin`; пароль задаётся переменной
+`AIRFLOW__API_AUTH__SIMPLE_AUTH_MANAGER__ADMIN_PASSWORD` в `docker-compose.yml`
+(минимум 8 символов, см. «Диагностика частых проблем»).
 
 Скрипты POSIX sh, запускаются из любого каталога (сами возвращаются в корень репозитория).
 
@@ -151,8 +200,11 @@ docker compose --profile observability up -d           # Grafana: 3000, Promethe
 `iceberg://clean.orders`; `agg_orders` — срабатывает по ассету (data-aware, не по крону);
 `iceberg_maintenance` — ежедневная компакция/retention.
 
-**Наблюдаемость:** `orders_ingest_valid_total` / `orders_ingest_invalid_total` — счётчики
-микробатчей (Pushgateway → Prometheus); Grafana datasource настроен автоматически.
+**Наблюдаемость:** `orders_ingest_valid_total` / `orders_ingest_invalid_total` —
+кумулятивные итоги с запуска ингеста (Gauge), пуш в Pushgateway после каждого микробатча,
+постоянная группировка `job=spark_ingest` (Pushgateway хранит серии до ручного удаления —
+группировка по батчу создавала бы утекающие серии). Ошибка пуша не ломает ингест —
+наблюдаемость не обязательный канал. Grafana datasource настроен автоматически.
 
 ## Как протестировать — критерии по каждому демо
 
@@ -168,7 +220,7 @@ docker compose --profile observability up -d           # Grafana: 3000, Promethe
 DAG-ом `iceberg_maintenance` по расписанию или вручную. Быстрая проверка результата
 компакции — число файлов данных в raw:
 
-```powershell
+```bash
 docker --% exec lakehouse-trino trino --execute "SELECT COUNT(*) FROM iceberg.raw.""orders$files"""
 ```
 
@@ -185,7 +237,7 @@ docker --% exec lakehouse-trino trino --execute "SELECT COUNT(*) FROM iceberg.ra
 а в метатаблице снапшотов копится история `append`-коммитов. На PowerShell проверено
 такими командами (SQL — в двойных кавычках, идентификатор метатаблицы — в экранированных):
 
-```powershell
+```bash
 docker --% exec lakehouse-trino trino --execute "SELECT COUNT(*) FROM iceberg.raw.orders"
 docker --% exec lakehouse-trino trino --execute "SELECT snapshot_id, committed_at, operation FROM iceberg.raw.\"orders$snapshots\""
 docker --% exec lakehouse-trino trino --execute "SELECT COUNT(*) FROM iceberg.raw.orders FOR VERSION AS OF <snapshot_id_из_списка>"
@@ -196,8 +248,10 @@ docker --% exec lakehouse-trino trino --execute "SELECT COUNT(*) FROM iceberg.ra
 заметно меньшее число строк, чем текущий счётчик, — состояние таблицы на тот момент,
 без копий данных и DELETE.
 
-Юнит-тесты DQ-шлюза (`jobs/src/test/.../dq/DqGatewayTest.java`) запускаются автоматически
-при сборке образа `spark-jobs` — отдельно ничего запускать не нужно.
+Аудит DQ-прогонов — в PostgreSQL-каталоге:
+```bash
+docker exec -i lakehouse-catalog-db psql -U trino -d iceberg -c "SELECT * FROM ops.dq_runs ORDER BY run_at DESC LIMIT 10"
+```
 
 ## Порты и RBAC
 
@@ -220,6 +274,27 @@ Spark-джобы — on demand (профиль `tools` запускается к
 
 - **Trino не отвечает после старта** — подождите 1–2 минуты; проверить:
   `docker exec -i lakehouse-trino trino --execute "SELECT 1"`.
+- **`failed to resolve reference "docker.io/mini-lakehouse/..."` / `not found`** —
+  `mini-lakehouse/*` — локальные образы, собираются из Dockerfile'ов модулей. Команда
+  `docker compose pull` умеет только скачивать готовые образы из реестра — для
+  локальных модулей она не нужна. Запускать `docker compose up -d --build`.
+- **`failed commit on ref "layer-sha256:..."` / unexpected commit digest** — слой образа
+  побился при пулле или в локальном кэше. Обычно помогает повторный
+  `docker compose pull` и `docker rmi <образ>` с рестартом Docker Desktop. Если падает
+  всегда на зеркале MinIO — слой побит у зеркала: перейти на запасной вариант
+  из комментария в `docker-compose.yml`.
+- **`offset was changed from X to Y, some data may have been missed` в ингесте** —
+  чекпойнты ингеста и лог Kafka разъехались: чекпойнт помнит позицию, которой в топике
+  уже нет (Kafka пересоздавался без volume при живых чекпойнтах). В текущей версии
+  compose данные брокера на volume `kafka-data` — пересоздание контейнера Kafka
+  offsets не теряет. Если ошибка всплыла на старом стенде (до этой правки) — только
+  согласованный сброс: `docker compose down -v` и `docker compose up -d --build`
+  (чекпойнты и Kafka родятся заново вместе). Не выключайте `failOnDataLoss` — он молча
+  скрывает потерю данных и обесценивает exactly-once демо.
+- **`execvpe(/bin/bash) failed` при запуске `bash scripts/...` из PowerShell** —
+  PowerShell передал команду в WSL, а в WSL-дистрибутиве нет `/bin/bash`
+  (не установлен или минимальный). Чинить WSL не обязательно: запускайте через
+  Git Bash — `& "C:\Program Files\Git\bin\bash.exe" scripts/stage1_demo.sh`.
 - **`SHOW SCHEMAS FROM iceberg` возвращает только `information_schema` и `system`,
   или `Schema 'raw' does not exist`** — рассинхрон имени JDBC-каталога: в
   `trino/etc/catalog/iceberg.properties` должно стоять
@@ -232,13 +307,34 @@ Spark-джобы — on demand (профиль `tools` запускается к
 - **Из PowerShell пропадают кавычки и `$` в командах `docker exec`** — PowerShell
   интерпретирует их до передачи в docker. Рабочий шаблон — стоп-парсинг `--%` и
   экранированные кавычки:
-  ```powershell
+  ```bash
   docker --% exec lakehouse-trino trino --execute "SELECT snapshot_id, committed_at, operation FROM iceberg.raw.\"orders$snapshots\""
   ```
 - **Скрипты пишут про «catalog not found»** — проверьте, что используете каталог
   `iceberg` (Trino), а не `lakehouse` (это имя только внутри Spark-джобов).
 - **Генератор падает с 409** — не падает: отказ несовместимой v3 перехватывается и
   логируется (демонстрация контракта). Управляется переменной `TRY_INCOMPATIBLE`.
+- **Airflow 3: вход в UI даёт 401 Invalid credentials (admin/admin не подходит)** —
+  сервис `airflow` работает с SimpleAuthManager (не FAB), поэтому переменные
+  `_AIRFLOW_WWW_USER_*` в compose игнорируются (строка «Skipping user creation as auth
+  manager different from Fab» в логах — норма). Пароль задаётся переменной
+  `AIRFLOW__API_AUTH__SIMPLE_AUTH_MANAGER__ADMIN_PASSWORD` (секция именно `api_auth`,
+  старый префикс `AIRFLOW__SIMPLE_AUTH_MANAGER__*` не работает). Важно: пароль должен
+  быть не короче 8 символов — короткий SimpleAuthManager молча отвергает и генерирует
+  случайный, который лежит в файле внутри контейнера:
+  `docker exec lakehouse-airflow cat /opt/airflow/simple_auth_manager_passwords.json.generated`.
+  После правки env —
+  `docker compose --profile orchestration up -d --force-recreate airflow`.
+- **Сборка образа airflow падает на `curl https://download.docker.com/...`** — зеркала
+  `registry-mirrors` в `daemon.json` действуют только на пуллы демона, а BuildKit
+  резолвит базовый образ сам и на зеркала не опирается. Два исправления (внесены в
+  `airflow/Dockerfile`): базовый образ явно через зеркало
+  (`FROM dockerhub.timeweb.cloud/apache/airflow:...`; запасной — `dh-mirror.gitverse.ru`)
+  и установка docker CLI из репозитория Debian
+  (`apt-get install -y --no-install-recommends docker.io`) вместо архива с
+  `download.docker.com` — демона внутри контейнера не нужно, CLI достаточно для работы
+  через проброшенный `/var/run/docker.sock`. Первая пересборка после правок:
+  `docker compose --profile orchestration build --no-cache airflow`.
 - **Дубли после рестарта ингеста** — проверьте, что volume `checkpoints` не удалён
   (`docker compose down -v` удаляет данные; для чистого эксперимента это ожидаемо).
 
@@ -250,7 +346,8 @@ Spark-джобы — on demand (профиль `tools` запускается к
 | MinIO, один узел | Реальный S3 (или Ceph), HA-каталог |
 | local[*] Spark | Кластер Spark, автоскейлинг |
 | single-node Kafka (KRaft) | Мультиброкерный кластер |
-| standalone Airflow, sqlite | HA Airflow, PostgreSQL-метабаза |
+| standalone Airflow, sqlite, SimpleAuthManager | HA Airflow, PostgreSQL-метабаза, FAB/OAuth |
+| демо-креды в properties/compose | Секреты в vault/KMS |
 | базовый RBAC | SSO/LDAP, row-level security |
 
 ## C4-диаграммы

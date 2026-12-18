@@ -5,8 +5,9 @@ import org.apache.spark.sql.SparkSession;
 /** Идемпотентное создание слоёв raw/clean/agg и invalid-таблицы. */
 public class CreateTables {
 
+    /** Создаёт схемы и таблицы, если их ещё нет; повторный запуск безопасен. */
     public static void main(String[] args) {
-        SparkSession spark = SparkBootstrap.newSession(JobsConfig.fromEnv(), "create-tables");
+        SparkSession spark = SparkBootstrap.newSession(JobsConfig.fromProperties(), "create-tables");
         try {
             spark.sql("CREATE SCHEMA IF NOT EXISTS lakehouse.raw");
             spark.sql("CREATE SCHEMA IF NOT EXISTS lakehouse.clean");
